@@ -758,6 +758,13 @@ func buildDirectRequestOptions(user *model.User, directRequest *auth.DirectLogin
 }
 
 func (s *Server) buildConnectToken(ctx ssh.Context, user *model.User, req *auth.DirectLoginAssetReq) (*model.ConnectToken, error) {
+	// BuildDirectConnectToken also serves direct SFTP logins, so SSH-only callers
+	// (exec, VS Code, port forwarding) must reject other protocols here.
+	if req.Protocol != model.ProtocolSSH {
+		msg := "not ssh asset connection"
+		logger.Errorf("Direct Request ssh failed: %s", msg)
+		return nil, errors.New(msg)
+	}
 	return auth.BuildDirectConnectToken(ctx, s.jmsService, user, req)
 }
 
