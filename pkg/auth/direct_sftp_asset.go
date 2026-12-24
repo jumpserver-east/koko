@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"strings"
 	"sync"
@@ -23,8 +25,14 @@ const (
 	AuthPhaseDirectSFTPAssetInteractive AuthPhase = "direct_sftp_asset_keyboard_interactive"
 )
 
+// maxDirectSFTPAssetAuthAttempts limits how many handshakes with the asset one
+// client connection may start, so a mistyped OTP can be entered again.
+const maxDirectSFTPAssetAuthAttempts = 3
+
 type directSFTPAssetAuthState struct {
 	Token     *model.ConnectToken
+	attempt   int
+	started   bool
 	ctxDone   <-chan struct{}
 	sessionID string
 
@@ -64,6 +72,10 @@ func continueDirectSFTPAssetAuth(ctx ssh.Context, challenger gossh.KeyboardInter
 		logger.Errorf("SSH conn[%s] direct sftp asset auth state not found", ctx.SessionID())
 		return authErr
 	}
+	if !state.started {
+		logger.Infof("SSH conn[%s] direct sftp asset auth retry, attempt %d", ctx.SessionID(), state.attempt)
+		state.startHandshake()
+	}
 	for {
 		prompt := state.currentPendingPrompt()
 		if prompt == nil {
@@ -79,20 +91,66 @@ func continueDirectSFTPAssetAuth(ctx ssh.Context, challenger gossh.KeyboardInter
 			default:
 				logger.Errorf("SSH conn[%s] direct sftp asset keyboard auth failed: %s",
 					ctx.SessionID(), event.err)
+				resetDirectSFTPAssetAuthState(ctx, state)
 				return authErr
 			}
 		}
 
 		answers, err := challenger(prompt.User, prompt.Instruction, prompt.Questions, prompt.Echos)
+		if err == nil && isClientAutoFilledAnswer(ctx, answers) {
+			logger.Infof("SSH conn[%s] direct sftp client answered with its login password, ask again",
+				ctx.SessionID())
+			answers, err = challenger(prompt.User, prompt.Instruction, prompt.Questions, prompt.Echos)
+		}
 		if submitErr := state.submitPromptAnswers(answers, err); submitErr != nil {
 			logger.Errorf("SSH conn[%s] direct sftp submit client answers failed: %s", ctx.SessionID(), submitErr)
+			resetDirectSFTPAssetAuthState(ctx, state)
 			return authErr
 		}
 		if err != nil {
 			logger.Errorf("SSH conn[%s] direct sftp interactive client answer failed: %s", ctx.SessionID(), err)
+			resetDirectSFTPAssetAuthState(ctx, state)
 			return authErr
 		}
 	}
+}
+
+// resetDirectSFTPAssetAuthState replaces a finished handshake, because nothing
+// will ever be sent on its events channel again and the next keyboard-interactive
+// attempt of the client would wait on it until the connection is closed.
+func resetDirectSFTPAssetAuthState(ctx ssh.Context, state *directSFTPAssetAuthState) {
+	if state.attempt >= maxDirectSFTPAssetAuthAttempts {
+		ctx.SetValue(ContextKeyDirectSFTPAssetAuthState, nil)
+		return
+	}
+	next := newDirectSFTPAssetAuthState(ctx.SessionID(), state.Token, ctx.Done())
+	next.attempt = state.attempt + 1
+	ctx.SetValue(ContextKeyDirectSFTPAssetAuthState, next)
+}
+
+// rememberClientPassword keeps a digest of the password the client logged in with,
+// see isClientAutoFilledAnswer.
+func rememberClientPassword(ctx ssh.Context, password string) {
+	if password != "" {
+		ctx.SetValue(ContextKeyClientPasswordDigest, sha256.Sum256([]byte(password)))
+	}
+}
+
+// isClientAutoFilledAnswer reports whether the client answered the asset's question
+// with the password it used to log in to koko. WinSCP does that by itself for the
+// first single hidden prompt, before the user can type the OTP. It reports true only
+// once per connection, so the same answer given again is passed on to the asset.
+func isClientAutoFilledAnswer(ctx ssh.Context, answers []string) bool {
+	digest, ok := ctx.Value(ContextKeyClientPasswordDigest).([sha256.Size]byte)
+	if !ok || len(answers) != 1 {
+		return false
+	}
+	answer := sha256.Sum256([]byte(answers[0]))
+	if subtle.ConstantTimeCompare(answer[:], digest[:]) != 1 {
+		return false
+	}
+	ctx.SetValue(ContextKeyClientPasswordDigest, nil)
+	return true
 }
 
 func prepareDirectSFTPAssetIfNeeded(ctx ssh.Context) error {
@@ -208,11 +266,13 @@ func newDirectSFTPAssetAuthState(sessionID string, token *model.ConnectToken, ct
 		Token:     token,
 		ctxDone:   ctxDone,
 		sessionID: sessionID,
+		attempt:   1,
 		events:    make(chan directSFTPAssetAuthEvent, 1),
 	}
 }
 
 func (s *directSFTPAssetAuthState) startHandshake() {
+	s.started = true
 	go func() {
 		prepared, err := newPreparedDirectSFTP(s.Token, srvconn.SSHClientKeyboardAuth(
 			buildDirectSFTPChallengeBridge(s.sessionID, s.Token, s.awaitClientAnswers),

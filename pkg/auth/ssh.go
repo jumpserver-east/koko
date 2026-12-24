@@ -56,6 +56,7 @@ func SSHPasswordAndPublicKeyAuth(jmsService *service.JMService) SSHAuthFunc {
 			logger.Errorf("SSH conn[%s] no password and publickey", ctx.SessionID())
 			return authErr
 		}
+		rememberClientPassword(ctx, password)
 		remoteAddr, _, _ := net.SplitHostPort(ctx.RemoteAddr().String())
 		username := ctx.User()
 		action := actionAccepted
@@ -239,6 +240,8 @@ const (
 	ContextKeyPreparedDirectSFTP = "CONTEXT_PREPARED_DIRECT_SFTP"
 
 	ContextKeyDirectSFTPAssetAuthState = "CONTEXT_DIRECT_SFTP_ASSET_AUTH_STATE"
+
+	ContextKeyClientPasswordDigest = "CONTEXT_CLIENT_PASSWORD_DIGEST"
 )
 
 type DirectLoginAssetReq struct {
